@@ -1,0 +1,176 @@
+#!/usr/bin/python3
+"""Append one line of temperature, fan, clock, power and load readings to the thermal log."""
+import argparse
+from datetime import datetime
+import os
+from pathlib import Path
+import re
+
+LOG = Path('/var/log/minion/thermal.log')
+HWMON = Path('/sys/class/hwmon')
+SUPPLIES = Path('/sys/class/power_supply')
+CPUS = Path('/sys/devices/system/cpu')
+PROC = Path('/proc')
+
+
+def read(path):
+    try:
+        return path.read_text().strip()
+    except (OSError, UnicodeError):
+        return ''
+
+
+def number(path, divisor, low, high):
+    """Read an integer sysfs value scaled by divisor, or None when absent or implausible."""
+    raw = read(path)
+    if not re.fullmatch(r'-?[0-9]{1,12}', raw):
+        return None
+    value = int(raw) / divisor
+    return value if low <= value <= high else None
+
+
+def token(text):
+    return re.sub(r'[^A-Za-z0-9_.+-]+', '_', text).strip('_') or 'unnamed'
+
+
+def sensors(hwmon=HWMON):
+    """Collect temperatures, fan speeds and power readings from every hwmon device.
+
+    Returns (summary, channels): summary holds the preferred cpu/gpu/ssd
+    temperatures, the first fan and the APU package power; channels lists
+    every plausible temperature as (driver/label, value)."""
+    summary, channels, seen = {}, [], set()
+    preferred = {}
+    for device in sorted(hwmon.glob('hwmon*')):
+        driver = token(read(device / 'name') or 'hwmon')
+        for path in sorted(device.glob('temp[0-9]*_input')):
+            channel = path.name.removesuffix('_input')
+            if read(device / (channel + '_fault')) == '1' or read(device / (channel + '_enable')) == '0':
+                continue
+            value = number(path, 1000, -40, 150)
+            try:
+                identity = path.resolve()
+            except (OSError, RuntimeError):
+                continue
+            if value is None or identity in seen:
+                continue
+            seen.add(identity)
+            label = read(device / (channel + '_label')) or channel
+            channels.append((f'{driver}/{token(label)}', value))
+            group, priority = None, 2
+            if driver == 'k10temp':
+                group = 'cpu'
+                priority = 0 if label == 'Tdie' else 1 if label == 'Tctl' else 2
+            elif driver == 'amdgpu':
+                group = 'gpu'
+                priority = 0 if label.lower() == 'edge' else 1
+            elif driver == 'nvme':
+                group = 'ssd'
+                priority = 0 if label.lower() == 'composite' else 1
+            if group is not None:
+                best = preferred.get(group)
+                # Prefer the documented channel; among equals keep the hottest.
+                if best is None or (priority, -value) < (best[0], -best[1]):
+                    preferred[group] = (priority, value)
+        for path in sorted(device.glob('fan[0-9]*_input')):
+            value = number(path, 1, 0, 30000)
+            if value is not None and 'fan' not in summary:
+                summary['fan'] = int(value)
+        if driver == 'amdgpu' and 'ppt' not in summary:
+            for name in ('power1_average', 'power1_input'):
+                value = number(device / name, 1_000_000, 0, 500)
+                if value is not None:
+                    summary['ppt'] = value
+                    break
+    for group, (_, value) in preferred.items():
+        summary[group] = value
+    return summary, channels
+
+
+def cpu_mhz(cpus=CPUS):
+    values = [number(path, 1000, 0, 20000) for path in cpus.glob('cpu[0-9]*/cpufreq/scaling_cur_freq')]
+    values = [v for v in values if v is not None]
+    return int(sum(values) / len(values)) if values else None
+
+
+def power_supply(supplies=SUPPLIES):
+    result = {}
+    for supply in sorted(supplies.glob('*')):
+        kind = read(supply / 'type')
+        if kind == 'Mains' and 'ac' not in result and read(supply / 'online') in ('0', '1'):
+            result['ac'] = read(supply / 'online')
+        elif kind == 'Battery' and 'bat' not in result and read(supply / 'scope') != 'Device':
+            capacity = read(supply / 'capacity')
+            if re.fullmatch(r'[0-9]{1,3}', capacity) and int(capacity) <= 100:
+                status = token(read(supply / 'status') or 'Unknown')
+                result['bat'] = f'{int(capacity)}/{status}'
+                watts = number(supply / 'power_now', 1_000_000, 0, 500)
+                if watts is not None:
+                    result['batw'] = watts
+    return result
+
+
+def memory_available_mib(proc=PROC):
+    match = re.search(r'^MemAvailable:\s+([0-9]+) kB', read(proc / 'meminfo'), re.M)
+    return int(match[1]) // 1024 if match else None
+
+
+def load_average(proc=PROC):
+    match = re.match(r'([0-9]+\.[0-9]+) ', read(proc / 'loadavg'))
+    return match[1] if match else None
+
+
+def sample(hwmon=HWMON, supplies=SUPPLIES, cpus=CPUS, proc=PROC, now=None):
+    """Return one log line: a timestamp, summary key=value fields, then every temperature channel."""
+    summary, channels = sensors(hwmon)
+    fields = []
+    for key in ('cpu', 'gpu', 'ssd'):
+        if key in summary:
+            fields.append(f'{key}={summary[key]:.1f}')
+    if 'ppt' in summary:
+        fields.append(f'ppt={summary["ppt"]:.1f}')
+    if 'fan' in summary:
+        fields.append(f'fan={summary["fan"]}')
+    mhz = cpu_mhz(cpus)
+    if mhz is not None:
+        fields.append(f'mhz={mhz}')
+    load = load_average(proc)
+    if load is not None:
+        fields.append(f'load={load}')
+    for key, value in power_supply(supplies).items():
+        fields.append(f'{key}={value:.1f}' if isinstance(value, float) else f'{key}={value}')
+    memory = memory_available_mib(proc)
+    if memory is not None:
+        fields.append(f'memavail={memory}')
+    stamp = (now or datetime.now().astimezone()).isoformat(timespec='seconds')
+    line = ' '.join([stamp, *fields])
+    if channels:
+        line += ' | ' + ' '.join(f'{name}={value:.1f}' for name, value in channels)
+    return line
+
+
+def append(line, log=LOG):
+    """Append and fsync, so the last sample survives a sudden power loss."""
+    log.parent.mkdir(parents=True, exist_ok=True)
+    descriptor = os.open(log, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    try:
+        os.write(descriptor, (line + '\n').encode())
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--print', action='store_true', help='Print the sample instead of appending it')
+    parser.add_argument('--log', type=Path, default=LOG, help=f'Log file (default {LOG})')
+    args = parser.parse_args(argv)
+    line = sample()
+    if args.print:
+        print(line)
+    else:
+        append(line, args.log)
+
+
+if __name__ == '__main__':
+    main()

@@ -63,7 +63,7 @@ if install_sensor_firmware():
 # Our no-recommends install includes them explicitly; they grant video-group
 # writes to screen backlights. New group membership takes effect next login.
 run('usermod', '-a', '-G', 'video', user.pw_name)
-for name in ('minion-session', 'minion-session-ready', 'minion-lock', 'minion-idle', 'minion-idle-controls', 'minion-rear-buttons', 'minion-status', 'minion-gamepad', 'minion-workspaces', 'minion-window-picker', 'minion-proxy-ui', 'minion-night-light', 'minion-terminal', 'minion-screenshot', 'minion-voice', 'minion-layout-popup', 'minion-battery-warnings'):
+for name in ('minion-session', 'minion-session-ready', 'minion-lock', 'minion-idle', 'minion-idle-controls', 'minion-rear-buttons', 'minion-status', 'minion-gamepad', 'minion-workspaces', 'minion-window-picker', 'minion-proxy-ui', 'minion-night-light', 'minion-terminal', 'minion-screenshot', 'minion-voice', 'minion-layout-popup', 'minion-battery-warnings', 'minion-thermal-log'):
     write('/usr/local/bin/' + name, HERE.joinpath(name).read_text(), 0o755)
 write('/etc/minion/sway.conf', HERE.joinpath('sway.conf').read_text())
 write('/etc/minion/gamepad.json', HERE.joinpath('gamepad.json').read_text())
@@ -156,6 +156,11 @@ run('udevadm', 'trigger', '--action=change', '--subsystem-match=input')
 run('udevadm', 'settle')
 for name in ('minion-gamepad', 'minion-workspaces', 'minion-screen-lock', 'minion-display-wake', 'minion-rear-buttons', 'minion-voice', 'minion-layout-popup', 'minion-battery-warnings'):
     write('/etc/systemd/user/' + name + '.service', HERE.joinpath(name + '.service').read_text())
+# Root-level sampler: one fsynced line per minute, independent of the session,
+# so an unlogged hardware cutoff still leaves a temperature/power history.
+for name in ('minion-thermal-log.service', 'minion-thermal-log.timer'):
+    write('/etc/systemd/system/' + name, HERE.joinpath(name).read_text())
+write('/etc/logrotate.d/minion-thermal-log', HERE.joinpath('minion-thermal-log.logrotate').read_text())
 write('/etc/greetd/config.toml', '''[terminal]
 vt = 1
 [default_session]
@@ -246,7 +251,7 @@ if not list(Path('/run/systemd/network').glob('*netplan*')):
     run('systemctl', 'disable', *([] if args.defer_activation else ['--now']), 'systemd-networkd-wait-online.service',
         'systemd-networkd.service', 'systemd-networkd.socket')
 run('systemctl', 'daemon-reload')
-run('systemctl', 'enable', 'NetworkManager.service', 'bluetooth.service', 'greetd.service', 'upower.service')
+run('systemctl', 'enable', 'NetworkManager.service', 'bluetooth.service', 'greetd.service', 'upower.service', 'minion-thermal-log.timer')
 run('systemctl', 'set-default', 'graphical.target')
 if args.defer_activation:
     print('Desktop configured. Reboot to activate networking and password-authenticated login.')
@@ -255,6 +260,7 @@ if args.defer_activation:
 run('systemctl', 'start', 'NetworkManager.service', 'bluetooth.service')
 run('nmcli', 'general', 'reload', 'conf')
 run('systemctl', 'restart' if battery_changed else 'start', 'upower.service')
+run('systemctl', 'start', 'minion-thermal-log.timer')
 run('netplan', 'apply')
 run('nm-online', '--quiet', '--wait-for-startup', '--timeout=60')
 # On a first renderer transition NM can retain an assumed external connection

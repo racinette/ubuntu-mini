@@ -77,6 +77,38 @@ systemctl status upower.service
 systemctl --user status minion-battery-warnings.service
 ```
 
+## Thermal log
+
+`minion-thermal-log.timer` runs a root-level sampler every minute, independently of
+the desktop session, lid state and HHD. Each sample appends one fsynced line to
+`/var/log/minion/thermal.log`, so a history survives an abrupt power cutoff that
+leaves nothing in the journal. The log is rotated weekly by logrotate and twelve
+compressed weeks are kept; a week is roughly 2 MB.
+
+Each line starts with a local timestamp, then summary fields, then every readable
+hwmon temperature channel after a `|` separator:
+
+```text
+2026-11-12T09:40:00+03:00 cpu=45.0 gpu=43.0 ssd=47.0 ppt=5.0 fan=5158 mhz=2400 load=0.40 ac=1 bat=100/Full batw=0.0 memavail=27000 | k10temp/Tctl=45.0 amdgpu/edge=43.0 nvme/Composite=47.0 iwlwifi_1/temp1=51.0 acpitz/temp1=20.0
+```
+
+`cpu`, `gpu` and `ssd` use the same channel preferences as the bar: `Tdie` over
+`Tctl`, GPU edge and NVMe composite, in °C. `ppt` is the APU package power in
+watts reported by the GPU driver, `fan` is the first hwmon fan in RPM, `mhz` is the
+mean current CPU clock, `load` is the one-minute load average, `ac` is charger
+presence, `bat` is the system battery percentage and status, `batw` its reported
+power in watts, and `memavail` is MemAvailable in MiB. Absent or implausible
+readings omit their field rather than printing a placeholder. The sampler reads
+sysfs only; it installs no sensor package and performs no fan or power control.
+
+After an unexplained shutdown, read the last lines before the gap:
+
+```sh
+tail -n 40 /var/log/minion/thermal.log
+minion-thermal-log --print
+systemctl list-timers minion-thermal-log.timer
+```
+
 ## Bottom bar
 
 The power block reads HHD's authenticated localhost API every five seconds, without sudo or configuration writes. `Auto` means its TDP override is disabled; `Limit 15W` is its configured steady APU target, not measured consumption or confirmation that the firmware applied it. The detailed skin/STAPM target takes precedence over the quick-access slider. An unavailable daemon or unready backend shows `Power ?`; enabled controls without a supported target show `Limit ?`. Left-click opens HHD; right-click explains the current power label.

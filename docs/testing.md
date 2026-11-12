@@ -35,6 +35,7 @@ python3 tests/check-terminal-launch.py
 python3 tests/check-window-origins.py
 python3 tests/check-neovim-input.py
 python3 tests/check-idle-policy.py
+python3 tests/check-thermal-log.py
 python3 tests/check-install-plan.py
 python3 tests/check-install-launch.py
 python3 tests/check-proxy.py

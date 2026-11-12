@@ -1,0 +1,12 @@
+[Unit]
+Description=Minion thermal log sample
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/minion-thermal-log
+LogsDirectory=minion
+LogsDirectoryMode=0755
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes

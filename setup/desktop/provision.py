@@ -141,6 +141,17 @@ HandleLidSwitchExternalPower=suspend
 HandleLidSwitchDocked=suspend
 IdleAction=ignore
 ''')
+# A build that outgrows RAM and swap stalls the desktop for minutes, then the
+# kernel's own OOM killer takes session daemons (including the lid inhibitor)
+# before the culprit. earlyoom ends the largest process once available memory
+# and free swap are both low, while the session still responds. The regex is
+# matched against short process names; systemd expands $EARLYOOM_ARGS without
+# shell quoting, so the value must contain no quotes or spaces inside arguments.
+write('/etc/default/earlyoom', '''# Managed by Minion setup; see docs/power-controls.md.
+# SIGTERM the largest process when available memory < 8% and free swap < 50%,
+# SIGKILL at half those thresholds. Never pick the compositor or session services.
+EARLYOOM_ARGS="-m 8 -s 50 -r 3600 --avoid (^|/)(systemd|systemd-.*|dbus-daemon|greetd|agreety|sway|swaybar|swayidle|swaylock|minion-.*|pipewire|wireplumber)$"
+''')
 # logind grants uinput access to the active local user, as used by common mappers.
 # Do not grant access to all keyboards or add the user to the input group.
 write('/etc/udev/rules.d/60-minion-gamepad-uinput.rules',
@@ -209,19 +220,22 @@ for portal in ('xdg-desktop-portal', 'xdg-desktop-portal-gtk', 'xdg-desktop-port
 PartOf=minion-session.target
 After=graphical-session.target
 ''')
+# The idle service holds the lid inhibitor. Whatever ends it, including the
+# kernel OOM killer, hands lid closes to logind's suspend fallback, so it always
+# comes back; the session target still stops it with the session.
 services = {
-    'polkit': '/usr/libexec/polkit-mate-authentication-agent-1',
-    'idle': '/usr/bin/systemd-inhibit --what=handle-lid-switch --mode=block --who=minion-idle --why=Session-lid-policy /usr/local/bin/minion-idle',
-    'network-applet': '/usr/bin/nm-applet',
+    'polkit': ('/usr/libexec/polkit-mate-authentication-agent-1', 'on-failure'),
+    'idle': ('/usr/bin/systemd-inhibit --what=handle-lid-switch --mode=block --who=minion-idle --why=Session-lid-policy /usr/local/bin/minion-idle', 'always'),
+    'network-applet': ('/usr/bin/nm-applet', 'on-failure'),
 }
-for name, command in services.items():
+for name, (command, restart) in services.items():
     write('/etc/systemd/user/minion-' + name + '.service', f'''[Unit]
 Description=Minion {name}
 PartOf=minion-session.target
 After=graphical-session.target
 [Service]
 ExecStart={command}
-Restart=on-failure
+Restart={restart}
 RestartSec=3
 ''')
 # Prefer packaged applet/night-light units and remove their older replacements.
@@ -251,7 +265,7 @@ if not list(Path('/run/systemd/network').glob('*netplan*')):
     run('systemctl', 'disable', *([] if args.defer_activation else ['--now']), 'systemd-networkd-wait-online.service',
         'systemd-networkd.service', 'systemd-networkd.socket')
 run('systemctl', 'daemon-reload')
-run('systemctl', 'enable', 'NetworkManager.service', 'bluetooth.service', 'greetd.service', 'upower.service', 'minion-thermal-log.timer')
+run('systemctl', 'enable', 'NetworkManager.service', 'bluetooth.service', 'greetd.service', 'upower.service', 'minion-thermal-log.timer', 'earlyoom.service')
 run('systemctl', 'set-default', 'graphical.target')
 if args.defer_activation:
     print('Desktop configured. Reboot to activate networking and password-authenticated login.')
@@ -261,6 +275,7 @@ run('systemctl', 'start', 'NetworkManager.service', 'bluetooth.service')
 run('nmcli', 'general', 'reload', 'conf')
 run('systemctl', 'restart' if battery_changed else 'start', 'upower.service')
 run('systemctl', 'start', 'minion-thermal-log.timer')
+run('systemctl', 'restart', 'earlyoom.service')
 run('netplan', 'apply')
 run('nm-online', '--quiet', '--wait-for-startup', '--timeout=60')
 # On a first renderer transition NM can retain an assumed external connection

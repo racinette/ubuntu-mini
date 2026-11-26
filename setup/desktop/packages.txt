@@ -57,3 +57,4 @@ powertop
 gnome-power-manager
 qbittorrent
 qt6-wayland
+earlyoom

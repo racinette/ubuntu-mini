@@ -109,6 +109,35 @@ minion-thermal-log --print
 systemctl list-timers minion-thermal-log.timer
 ```
 
+## Memory protection
+
+Setup installs Ubuntu's `earlyoom` package and enables `earlyoom.service` at boot.
+A build or test run that outgrows the 30 GB of RAM and the 8 GB swap file first
+stalls the desktop for minutes of swap thrashing; the kernel's own OOM killer then
+acts late and takes whatever is cheapest, which on 2026-11-26 included PipeWire,
+the user `systemd` instance and `minion-idle.service`. Losing that service releases
+the lid inhibitor, and logind's suspend fallback put the device to sleep while
+Keep awake was on. Every later lid close suspended as well.
+
+earlyoom watches available memory and free swap several times a second. Only when
+**both** are low, available memory under 8% and free swap under 50% of the total,
+it sends SIGTERM to the process with the highest kernel OOM score, normally the
+one holding the most memory. If pressure keeps growing, it sends SIGKILL at 4% and
+25%. `/etc/default/earlyoom` carries the policy; the `--avoid` pattern keeps it from
+choosing systemd, D-Bus, greetd, Sway and its helpers, PipeWire or any `minion-*`
+service, so a runaway compiler or test runner dies and the session stays usable.
+Victims are logged to the journal, together with an hourly memory report.
+
+This protects the desktop, not the workload: the build loses one process. Builds
+that need more memory than the device has should run with fewer parallel jobs or
+inside their own limit, for example `systemd-run --user --scope -p MemoryMax=20G`.
+Inspect the daemon and recent kills with:
+
+```sh
+systemctl status earlyoom.service
+journalctl -u earlyoom.service -g 'sending'
+```
+
 ## Bottom bar
 
 The power block reads HHD's authenticated localhost API every five seconds, without sudo or configuration writes. `Auto` means its TDP override is disabled; `Limit 15W` is its configured steady APU target, not measured consumption or confirmation that the firmware applied it. The detailed skin/STAPM target takes precedence over the quick-access slider. An unavailable daemon or unready backend shows `Power ?`; enabled controls without a supported target show `Limit ?`. Left-click opens HHD; right-click explains the current power label.

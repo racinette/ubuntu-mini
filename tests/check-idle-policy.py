@@ -7,7 +7,9 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import runpy
+import shlex
 import subprocess
 import tempfile
 from unittest.mock import Mock, patch
@@ -19,17 +21,51 @@ supervise = policy['supervise']
 
 # logind remains a safe fallback outside the desktop session.
 # The running idle service owns lid handling so Awake can suppress lid sleep.
-tree = ast.parse((project / 'setup/desktop/provision.py').read_text())
-lid_policy = [ast.literal_eval(node.args[1]) for node in ast.walk(tree)
-              if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-              and node.func.id == 'write' and node.args
-              and isinstance(node.args[0], ast.Constant)
-              and node.args[0].value == '/etc/systemd/logind.conf.d/60-minion-power.conf']
-assert len(lid_policy) == 1
+provision_text = (project / 'setup/desktop/provision.py').read_text()
+tree = ast.parse(provision_text)
+
+
+def written(path):
+    """Return the constant contents provision.py writes to one path."""
+    contents = [ast.literal_eval(node.args[1]) for node in ast.walk(tree)
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id == 'write' and node.args
+                and isinstance(node.args[0], ast.Constant) and node.args[0].value == path]
+    assert len(contents) == 1, path
+    return contents[0]
+
+
 config = configparser.ConfigParser()
-config.read_string(lid_policy[0])
+config.read_string(written('/etc/systemd/logind.conf.d/60-minion-power.conf'))
 for setting in ('HandleLidSwitch', 'HandleLidSwitchExternalPower', 'HandleLidSwitchDocked'):
     assert config['Login'][setting] == 'suspend'
+
+# The inhibitor only protects while minion-idle runs. On 2026-11-26 a build
+# exhausted RAM and swap, the kernel OOM killer took the idle service and logind
+# suspended with Keep awake on, so the idle service restarts unconditionally.
+services = [node.value for node in ast.walk(tree) if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == 'services' for target in node.targets)]
+assert len(services) == 1
+services = ast.literal_eval(services[0])
+assert services['idle'][0].startswith('/usr/bin/systemd-inhibit --what=handle-lid-switch --mode=block')
+assert services['idle'][1] == 'always'
+assert all(restart == 'on-failure' for name, (_, restart) in services.items() if name != 'idle')
+assert 'Restart={restart}' in provision_text
+
+# earlyoom ends the runaway process before the kernel reaches session daemons.
+assert 'earlyoom' in (project / 'setup/desktop/packages.txt').read_text().split()
+earlyoom = re.search(r'^EARLYOOM_ARGS="(.*)"$', written('/etc/default/earlyoom'), re.M).group(1)
+# systemd splits $EARLYOOM_ARGS on whitespace without interpreting quotes.
+assert "'" not in earlyoom and '\\' not in earlyoom
+arguments = shlex.split(earlyoom)
+assert arguments[arguments.index('-m') + 1].isdigit() and arguments[arguments.index('-s') + 1].isdigit()
+avoid = re.compile(arguments[arguments.index('--avoid') + 1])
+for name in ('systemd', 'systemd-logind', 'dbus-daemon', 'greetd', 'agreety', 'sway', 'swaybar', 'swayidle',
+             'swaylock', 'minion-idle', 'minion-idle-con', 'minion-gamepad', 'pipewire', 'wireplumber'):
+    assert avoid.search(name), name
+for name in ('acton', 'node', 'node (vitest 1)', 'claude', 'foot', 'firefox', 'telegram-deskto'):
+    assert not avoid.search(name), name
+assert "'earlyoom.service'" in provision_text and "'restart', 'earlyoom.service'" in provision_text
 
 with tempfile.TemporaryDirectory() as temporary:
     supplies = Path(temporary)
@@ -443,4 +479,4 @@ child.terminate.assert_called_once_with()
 child.kill.assert_called_once_with()
 assert child.wait.call_count == 2
 
-print('Idle policy checks passed: Awake-aware lid handling, persistent manual blanking, charger detection, AC/battery transitions, cleanup and failure handling.')
+print('Idle policy checks passed: Awake-aware lid handling, persistent manual blanking, charger detection, AC/battery transitions, cleanup, failure handling, idle-service restart and earlyoom policy.')

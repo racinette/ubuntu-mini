@@ -1,0 +1,176 @@
+#!/usr/bin/python3
+"""Pick a nearby Wi-Fi network in a fuzzel menu and connect through NetworkManager."""
+import argparse
+import subprocess
+import sys
+
+EDITOR = 'Advanced network configuration (hidden/enterprise networks, saved profiles)'
+RESCAN = 'Rescan'
+RADIO_ON = 'Turn Wi-Fi on'
+RADIO_OFF = 'Turn Wi-Fi off'
+MENU = ['fuzzel', '--dmenu', '--layer=overlay', '--width=64', '--lines=14']
+
+
+def nmcli(*arguments, **options):
+    return subprocess.run(['nmcli', '-t', '--escape', 'no', *arguments], text=True,
+                          capture_output=True, timeout=options.pop('timeout', 60), **options)
+
+
+def parse_networks(text):
+    """Strongest entry per SSID from `nmcli -f IN-USE,SIGNAL,SECURITY,SSID device wifi list`."""
+    networks = {}
+    for line in text.splitlines():
+        parts = line.split(':', 3)
+        if len(parts) < 4:
+            continue
+        in_use, signal, security, ssid = parts
+        if not ssid:
+            continue  # Hidden networks are configured in the connection editor.
+        try:
+            strength = int(signal)
+        except ValueError:
+            strength = 0
+        entry = {'ssid': ssid, 'signal': strength, 'secured': bool(security.strip()),
+                 'connected': in_use.strip() == '*'}
+        previous = networks.get(ssid)
+        if previous is None or (entry['connected'], strength) > (previous['connected'], previous['signal']):
+            networks[ssid] = entry
+    return sorted(networks.values(), key=lambda entry: (not entry['connected'], -entry['signal'], entry['ssid']))
+
+
+def entry_label(network, saved):
+    marks = []
+    if network['connected']:
+        marks.append('connected')
+    elif network['ssid'] in saved:
+        marks.append('saved')
+    marks.append('secured' if network['secured'] else 'open')
+    return f"{'*' if network['connected'] else ' '} {network['ssid']:<32.32} {network['signal']:>3}%  {', '.join(marks)}"
+
+
+def menu_entries(networks, saved, radio_enabled=True):
+    """Label to action pairs, networks first and controls last."""
+    entries = []
+    if radio_enabled:
+        for network in networks:
+            entries.append((entry_label(network, saved), ('connect', network)))
+        entries.append((RESCAN, ('rescan', None)))
+        entries.append((RADIO_OFF, ('radio', 'off')))
+    else:
+        entries.append((RADIO_ON, ('radio', 'on')))
+    entries.append((EDITOR, ('editor', None)))
+    return entries
+
+
+def scan(rescan):
+    result = nmcli('-f', 'IN-USE,SIGNAL,SECURITY,SSID', 'device', 'wifi', 'list', '--rescan', 'yes' if rescan else 'auto')
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or 'Wi-Fi status is unavailable')
+    return parse_networks(result.stdout)
+
+
+def saved_ssids():
+    saved = set()
+    listing = nmcli('-f', 'UUID,TYPE', 'connection', 'show')
+    for line in listing.stdout.splitlines():
+        uuid, _, kind = line.partition(':')
+        if kind == '802-11-wireless':
+            ssid = nmcli('-g', '802-11-wireless.ssid', 'connection', 'show', 'uuid', uuid).stdout.strip()
+            if ssid:
+                saved.add(ssid)
+    return saved
+
+
+def choose(entries, prompt):
+    labels = [label for label, _ in entries]
+    choice = subprocess.run([*MENU, '--prompt=' + prompt], input='\n'.join(labels) + '\n',
+                            text=True, capture_output=True)
+    if choice.returncode:
+        return None
+    return dict(entries).get(choice.stdout.rstrip('\n'))
+
+
+def ask_password(ssid):
+    prompt = subprocess.run([*MENU, '--password', '--lines=0', f'--prompt=Password for {ssid}: '],
+                            input='', text=True, capture_output=True)
+    if prompt.returncode:
+        return None
+    return prompt.stdout.rstrip('\n')
+
+
+def notify(title, body, urgent=False):
+    subprocess.run(['notify-send', '-a', 'minion', '-t', '2500' if not urgent else '8000',
+                    *(['-u', 'critical'] if urgent else []), '--', title, body], check=False)
+
+
+def connect(network, saved):
+    ssid = network['ssid']
+    if network['connected']:
+        notify('Wi-Fi', f'Already connected to {ssid}')
+        return
+    command = ['device', 'wifi', 'connect', ssid]
+    if network['secured'] and ssid not in saved:
+        password = ask_password(ssid)
+        if password is None:
+            return
+        if len(password) < 8:
+            notify('Wi-Fi', 'Wi-Fi passwords need at least 8 characters.', urgent=True)
+            return
+        command += ['password', password]
+    notify('Wi-Fi', f'Connecting to {ssid}…')
+    result = nmcli(*command, timeout=90)
+    if result.returncode:
+        reason = result.stderr.strip().removeprefix('Error: ') or 'connection failed'
+        if 'Secrets were required' in reason or 'secrets' in reason.lower():
+            reason = 'Wrong password or authentication failed.'
+        notify('Wi-Fi', f'Could not connect to {ssid}: {reason}', urgent=True)
+        return
+    notify('Wi-Fi', f'Connected to {ssid}')
+
+
+def editor():
+    subprocess.Popen(['nm-connection-editor'], stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def run_menu(rescan=False):
+    while True:
+        radio_enabled = nmcli('radio', 'wifi').stdout.strip() == 'enabled'
+        networks = scan(rescan) if radio_enabled else []
+        action = choose(menu_entries(networks, saved_ssids() if radio_enabled else set(), radio_enabled),
+                        'Wi-Fi > ')
+        if action is None:
+            return
+        kind, value = action
+        if kind == 'connect':
+            connect(value, saved_ssids())
+            return
+        if kind == 'editor':
+            editor()
+            return
+        if kind == 'radio':
+            nmcli('radio', 'wifi', value)
+            rescan = value == 'on'
+            continue
+        rescan = True  # Rescan: show the menu again with fresh results.
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', nargs='?', choices=('menu', 'list', 'rescan'), default='menu')
+    args = parser.parse_args(argv)
+    try:
+        if args.action == 'list':
+            saved = saved_ssids()
+            for network in scan(False):
+                print(entry_label(network, saved))
+            return 0
+        run_menu(rescan=args.action == 'rescan')
+    except (RuntimeError, subprocess.TimeoutExpired) as error:
+        notify('Wi-Fi', str(error) or 'NetworkManager did not answer in time.', urgent=True)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

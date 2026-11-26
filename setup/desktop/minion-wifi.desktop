@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Wi-Fi networks
+Comment=Pick a nearby network and connect
+Exec=minion-wifi
+Icon=network-wireless
+Terminal=false
+Categories=Settings;Network;

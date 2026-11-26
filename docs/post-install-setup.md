@@ -506,13 +506,18 @@ See [REAPER controls](gamepad-controls.md#reaper-editing-profile).
 
 The WIN Mini's built-in keyboard supports English (US) and Russian typing. Press **Ctrl+Space** to switch; the bar shows **US** or **RU**, and a centered popup briefly confirms the active language. It disappears after one second; switching again updates the same popup. `minion-layout-popup.service` watches actual Sway layout changes, including the gamepad shortcut, without displaying anything at login or changing focus. Select remains the gamepad window picker. Menus and system messages remain English. Desktop shortcuts keep the same physical keys in either layout. The physical keyboard and gamepad share a keymap so L2/R2 modifiers also work with physical typing; hold R2 and press the spacebar to switch languages. Personal layout overrides in `~/.config/sway/minion.conf` still take precedence.
 
-Use the **NetworkManager tray icon** in the bottom bar to view nearby Wi-Fi
-networks and connect; its existing password prompts handle new networks.
-Click the **Wi-Fi** text in the bar, or choose **Advanced Network Configuration**
-from Super+D, to open NetworkManager's connection editor for saved profiles,
-hidden networks and enterprise authentication. Right-clicking the bar's Wi-Fi
-text shows the current SSID. Opening the menu or editor alone does not change
-your connection. Setup removes the former custom Wi-Fi chooser on upgrade.
+Click the **Wi-Fi** text in the bar, or choose **Wi-Fi networks** from Super+D, to
+open the network picker: a fuzzel menu listing nearby networks by signal strength,
+with the connected and saved ones marked. Type to filter, press Enter to connect.
+A new secured network asks for its password in a masked prompt; saved and open
+networks connect directly, and a notification reports the result. The last entries
+rescan, turn Wi-Fi off or on, and open NetworkManager's connection editor
+(**Advanced Network Configuration** in the launcher) for hidden networks, enterprise
+authentication and saved profiles. Right-clicking the bar's Wi-Fi text shows the
+current SSID. The NetworkManager tray icon still shows the connection state, but
+Sway 1.9's bar cannot draw its menu, so clicking it does nothing. Setup removes the
+former GTK Wi-Fi chooser on upgrade. `minion-wifi list` prints the same list in a
+terminal.
 
 On the GPD WIN Mini 2023 (`G1617-01`), setup seeds the internal microphone at **10% input volume**, which selects **0 dB Capture and 0 dB Internal Mic Boost** on its ALC245 codec. The initial 100% level selected +30 dB for each control and badly distorted speech during the device check. Setup writes only this internal-microphone route in `~/.local/state/wireplumber/default-routes` before the first desktop login; other audio devices and any saved microphone level are preserved. Later volume changes persist normally, and setup reruns retain them. To apply the tested level manually in an existing session, run `pactl set-source-volume alsa_input.pci-0000_63_00.6.analog-stereo 10%`, or adjust the internal microphone in `pavucontrol`.
 
